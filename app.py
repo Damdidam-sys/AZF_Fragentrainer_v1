@@ -1,11 +1,20 @@
 import csv
+from datetime import datetime, timezone
 import json
 import os
 import random
+
+import gspread
+from google.oauth2.service_account import Credentials
+import pandas as pd
 import streamlit as st
 
 SCORE_FILE = "score_history.json"
 CACHE_FILE = "azf_erklaerungen.json"
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
 
 st.set_page_config(page_title="AZF Fragentrainer", page_icon="✈️")
 
@@ -40,40 +49,113 @@ def load_cache():
     try:
       with open(CACHE_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
-        # Wir bauen ein Dictionary auf: { "Fragen-Wortlaut": "Erklärung-Text" }
         if isinstance(data, list):
           return {item["question"]: item["explanation"] for item in data}
         elif isinstance(data, dict):
           return data
-    except Exception as e:
+    except (OSError, json.JSONDecodeError, KeyError, TypeError) as e:
       st.error(f"Fehler beim Laden des Caches: {e}")
       return {}
   return {}
 
 
-# 3. Score-Historie laden & speichern
-def load_scores():
+# 3. Google-Sheets-Leaderboard & Fallback-Historie
+def has_sheets_config() -> bool:
+  return "gcp_service_account" in st.secrets and "leaderboard" in st.secrets
+
+
+@st.cache_resource
+def get_worksheet():
+  creds = Credentials.from_service_account_info(
+      dict(st.secrets["gcp_service_account"]), scopes=SCOPES
+  )
+  client = gspread.authorize(creds)
+  cfg = st.secrets["leaderboard"]
+  sheet = client.open_by_key(cfg["spreadsheet_id"])
+  return sheet.worksheet(cfg.get("worksheet_name", "scores"))
+
+
+def load_local_scores():
   if os.path.exists(SCORE_FILE):
     try:
       with open(SCORE_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
-    except:
+    except (OSError, json.JSONDecodeError):
       return []
   return []
 
 
+def save_local_score(player, score, total):
+  history = load_local_scores()
+  history.append({
+      "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+      "player": player,
+      "score": score,
+      "total": total,
+      "percentage": round((score / total) * 100, 1) if total else 0.0,
+  })
+  try:
+    with open(SCORE_FILE, "w", encoding="utf-8") as f:
+      json.dump(history, f, indent=4)
+  except OSError:
+    pass
+
+
 def save_score(score, total):
-  history = load_scores()
-  history.append(
-      {
-          "session": len(history) + 1,
-          "score": score,
-          "total": total,
-          "percentage": round((score / total) * 100, 1),
-      }
+  player = (st.session_state.get("player_name") or "Gast").strip() or "Gast"
+  pct = round((score / total) * 100, 1) if total else 0.0
+  timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+  st.session_state.setdefault("session_scores", []).append({
+      "timestamp": timestamp,
+      "player": player,
+      "score": int(score),
+      "total": int(total),
+      "percentage": pct,
+  })
+
+  if not has_sheets_config():
+    save_local_score(player, score, total)
+    return False, "Keine Google-Secrets gefunden – lokal/in Session gespeichert."
+
+  try:
+    ws = get_worksheet()
+    ws.append_row(
+        [timestamp, player, int(score), int(total), pct],
+        value_input_option="USER_ENTERED",
+    )
+    load_leaderboard.clear()
+    return True, "Ergebnis im gemeinsamen Leaderboard gespeichert."
+  except Exception as exc:
+    save_local_score(player, score, total)
+    return False, f"Sheets-Fehler (lokal gesichert): {exc}"
+
+
+@st.cache_data(ttl=15)
+def load_leaderboard() -> pd.DataFrame:
+  cols = ["timestamp", "player", "score", "total", "percentage"]
+  if not has_sheets_config():
+    fallback = st.session_state.get("session_scores") or load_local_scores()
+    return pd.DataFrame(fallback, columns=cols) if fallback else pd.DataFrame(columns=cols)
+
+  try:
+    rows = get_worksheet().get_all_records()
+  except Exception:
+    fallback = st.session_state.get("session_scores") or load_local_scores()
+    return pd.DataFrame(fallback, columns=cols) if fallback else pd.DataFrame(columns=cols)
+
+  if not rows:
+    return pd.DataFrame(columns=cols)
+
+  df = pd.DataFrame(rows)
+  for col in cols:
+    if col not in df.columns:
+      df[col] = None
+  return df.sort_values(
+      by=["percentage", "score", "timestamp"],
+      ascending=[False, False, False],
+      na_position="last",
   )
-  with open(SCORE_FILE, "w", encoding="utf-8") as f:
-    json.dump(history, f, indent=4)
 
 
 all_questions = load_questions()
@@ -82,6 +164,7 @@ ai_cache = load_cache()
 # --- SIDEBAR FÜR EINSTELLUNGEN ---
 with st.sidebar:
   st.header("⚙️ Einstellungen")
+  st.text_input("Name fürs Leaderboard", key="player_name", value="Gast")
   if ai_cache:
     st.success(f"✅ Lokaler Cache geladen ({len(ai_cache)} Erklärungen)")
   else:
@@ -124,30 +207,25 @@ if not st.session_state.session_active:
       ),
   )
 
-  # Permanentes Scoreboard anzeigen
-  history = load_scores()
-  if history:
-    st.markdown("### 📊 Dein permanentes Scoreboard")
-    total_sessions = len(history)
-    avg_score = round(
-        sum(h["percentage"] for h in history) / total_sessions, 1
-    )
+  # Gemeinsames Leaderboard anzeigen
+  lb_df = load_leaderboard()
+  if not lb_df.empty:
+    st.markdown("### 🏆 Gemeinsames Scoreboard")
+    total_sessions = len(lb_df)
+    avg_score = round(pd.to_numeric(lb_df["percentage"], errors="coerce").mean(), 1)
     col1, col2 = st.columns(2)
     col1.metric("Absolvierte Sessions", total_sessions)
     col2.metric("Durchschnittliche Quote", f"{avg_score} %")
 
-    with st.expander("Historie aller bisherigen Sessions anzeigen"):
-      for h in reversed(history):
-        st.write(
-            f"Session {h['session']}: **{h['score']}/{h['total']} richtig**"
-            f" ({h['percentage']} %)"
-        )
+    with st.expander("Leaderboard (Top 20) anzeigen"):
+      st.dataframe(lb_df.head(20), use_container_width=True, hide_index=True)
 
   if st.button("🚀 Neue Session starten"):
     st.session_state.session_active = True
     st.session_state.qi = 0
     st.session_state.score = 0
     st.session_state.answered = False
+    st.session_state.score_saved = False
     st.session_state.use_ai_session = use_ai_toggle
 
     num_questions = min(40, len(all_questions))
@@ -201,7 +279,6 @@ else:
     else:
       # Feedback anzeigen nach Einreichen
       selected_idx = options_text.index(st.session_state.selected_option)
-      correct_answer_text = q_data["options"][0]
 
       for i, opt in enumerate(options_text):
         orig_idx = original_indices[i]
@@ -251,8 +328,15 @@ else:
     percentage = round((final_score / final_total) * 100, 1)
 
     if not st.session_state.get("score_saved", False):
-      save_score(final_score, final_total)
+      ok, msg = save_score(final_score, final_total)
       st.session_state.score_saved = True
+      st.session_state.save_status = (ok, msg)
+
+    ok, msg = st.session_state.get("save_status", (False, ""))
+    if ok:
+      st.toast(msg)
+    elif msg:
+      st.info(msg)
 
     st.balloons()
     st.subheader("🏁 Session beendet!")
